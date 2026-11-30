@@ -69,11 +69,13 @@ export async function fetchMultiDriveRoutes(
             for (const step of route.legs[0].steps) {
               const stepDist = Math.round(step.distance);
               const distText = stepDist > 1000 ? `${(stepDist / 1000).toFixed(1)} km` : `${stepDist} m`;
+              const loc = step.maneuver?.location;
               maneuvers.push({
                 instruction: formatManeuverText(step),
                 street: step.name || 'Highway / Street',
                 distanceText: distText,
                 icon: getManeuverIcon(step.maneuver?.type, step.maneuver?.modifier),
+                coordinate: Array.isArray(loc) ? { latitude: loc[1], longitude: loc[0] } : undefined,
               });
             }
           }

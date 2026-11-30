@@ -12,7 +12,7 @@ import MapView, { Marker, Circle, Polyline, Region, MapType } from 'react-native
 import * as Location from 'expo-location';
 
 import { Coordinate, DestinationTarget, ParkingSpot, TurnManeuver, NavPhase, DriveRouteOption, CameraWarning, SpeedAlert, SpeedCamera, CameraDisplayMode, RoadHazard, SavedLocation } from '../src/types/parking';
-import { scanNearbyParkingSpots } from '../src/services/parkingScanner';
+import { scanNearbyParkingSpots, PARKING_SEARCH_RADIUS_METERS } from '../src/services/parkingScanner';
 import { fetchMultiDriveRoutes, fetchWalkingRoute } from '../src/services/routingService';
 import { SPEED_CAMERAS, getUpcomingCameraWarning, calculateSpeedFine } from '../src/services/cameraRadarService';
 import { SearchBar } from '../src/components/SearchBar';
@@ -32,12 +32,18 @@ import {
   addExploredCoordinate,
   ExploredGeometry,
 } from '../src/services/scratchMapService';
-import { startScratchMapTracking } from '../src/services/scratchMapTracker';
+import { startScratchMapTracking, stopScratchMapTracking } from '../src/services/scratchMapTracker';
+import { getDistanceInMeters } from '../src/utils/distance';
 
 const DEFAULT_COORDS: Coordinate = {
   latitude: 52.3676,
   longitude: 4.9041,
 };
+
+// A turn counts as reached once the car is this close to it, in meters.
+const MANEUVER_REACHED_METERS = 40;
+// Reaching the parking spot switches navigation to the walking leg, in meters.
+const ARRIVAL_RADIUS_METERS = 50;
 
 function calculateBearing(start: Coordinate, end: Coordinate): number {
   const startLat = (start.latitude * Math.PI) / 180;
@@ -85,8 +91,7 @@ export default function MapScreen() {
   const [navPhase, setNavPhase] = useState<NavPhase>('driving');
   const [currentSpeed, setCurrentSpeed] = useState(48); // km/h
   const [isVoiceMuted, setIsVoiceMuted] = useState(false);
-  const [simStep, setSimStep] = useState(0);
-  const [simIntervalId, setSimIntervalId] = useState<ReturnType<typeof setInterval> | null>(null);
+  const [maneuverIndex, setManeuverIndex] = useState(0);
 
   // Flitsmeister Radar & Speed Warning State
   const [speedLimit, setSpeedLimit] = useState(50); // km/h (dynamic according to road or speed camera)
@@ -96,6 +101,9 @@ export default function MapScreen() {
   const [mapType, setMapType] = useState<MapType>('standard');
   const [showTraffic, setShowTraffic] = useState(true);
   const [showScratchMap, setShowScratchMap] = useState(false);
+  // The location watcher is set up once, so it reads the toggle through a ref, not a stale closure.
+  const showScratchMapRef = useRef(showScratchMap);
+  showScratchMapRef.current = showScratchMap;
   const [cameraDisplayMode, setCameraDisplayMode] = useState<CameraDisplayMode>('always');
   const [exploredGeometry, setExploredGeometry] = useState<ExploredGeometry>(null);
 
@@ -184,13 +192,24 @@ export default function MapScreen() {
     );
   };
 
-  // Load persisted Scratch Map geometry & start background tracker
+  // Load persisted Scratch Map geometry. Tracking is NOT started here: background
+  // location is requested only when the user switches the scratch map on.
   useEffect(() => {
     loadExploredGeometry().then((geo) => {
       if (geo) setExploredGeometry(geo);
     });
-    startScratchMapTracking();
   }, []);
+
+  // Background location is requested on the user's action, never at launch.
+  const handleToggleScratchMap = async () => {
+    if (showScratchMap) {
+      setShowScratchMap(false);
+      await stopScratchMapTracking();
+      return;
+    }
+    setShowScratchMap(true);
+    await startScratchMapTracking();
+  };
 
   const userCoord: Coordinate = useMemo(() => {
     if (location) {
@@ -202,14 +221,9 @@ export default function MapScreen() {
     return DEFAULT_COORDS;
   }, [location]);
 
-  const [vehiclePosition, setVehiclePosition] = useState<Coordinate>(userCoord);
-
   useEffect(() => {
     userCoordRef.current = userCoord;
-    if (!isNavigating) {
-      setVehiclePosition(userCoord);
-    }
-  }, [userCoord.latitude, userCoord.longitude, isNavigating]);
+  }, [userCoord.latitude, userCoord.longitude]);
 
   // Request foreground location permissions & start watch subscription
   useEffect(() => {
@@ -235,9 +249,11 @@ export default function MapScreen() {
             setRegion(initialRegion);
             mapRef.current?.animateToRegion(initialRegion, 800);
 
-            addExploredCoordinate(currentLoc.coords.latitude, currentLoc.coords.longitude).then((geo) => {
-              if (isMounted && geo) setExploredGeometry(geo);
-            });
+            if (showScratchMapRef.current) {
+              addExploredCoordinate(currentLoc.coords.latitude, currentLoc.coords.longitude).then((geo) => {
+                if (isMounted && geo) setExploredGeometry(geo);
+              });
+            }
           }
 
           locSubscription = await Location.watchPositionAsync(
@@ -252,9 +268,11 @@ export default function MapScreen() {
                 if (updatedLoc.coords.speed && updatedLoc.coords.speed > 0) {
                   setCurrentSpeed(Math.round(updatedLoc.coords.speed * 3.6));
                 }
-                addExploredCoordinate(updatedLoc.coords.latitude, updatedLoc.coords.longitude).then((geo) => {
-                  if (isMounted && geo) setExploredGeometry(geo);
-                });
+                if (showScratchMapRef.current) {
+                  addExploredCoordinate(updatedLoc.coords.latitude, updatedLoc.coords.longitude).then((geo) => {
+                    if (isMounted && geo) setExploredGeometry(geo);
+                  });
+                }
               }
             }
           );
@@ -269,25 +287,51 @@ export default function MapScreen() {
     return () => {
       isMounted = false;
       locSubscription?.remove();
-      if (simIntervalId) clearInterval(simIntervalId);
     };
   }, []);
 
-  // 750m Scan Center: Focuses on destination if selected, or user location
+  // Scan Center: focuses on the destination if one is selected, else the user
   const scanCenter: Coordinate = destination ? destination.coordinate : userCoord;
 
-  // Run the 750m spatial parking scanner & priority algorithm around the destination
-  const { spots: nearbySpots, optimalSpot: scannedOptimal } = useMemo(() => {
-    return scanNearbyParkingSpots(scanCenter);
-  }, [scanCenter]);
-
-  // Auto-select optimal spot when destination changes
+  // Look up real public parking around the destination (OpenStreetMap via Overpass).
+  // Runs once per destination, never on a GPS tick. A failed or empty lookup is
+  // reported to the user - no spot is invented.
   useEffect(() => {
-    if (destination && scannedOptimal && !isNavigating) {
-      setOptimalSpot(scannedOptimal);
-      setSelectedSpot(scannedOptimal);
+    if (!destination) {
+      setOptimalSpot(null);
+      setSelectedSpot(null);
+      return;
     }
-  }, [destination, scannedOptimal, isNavigating]);
+
+    let isMounted = true;
+    const { name, coordinate } = destination;
+
+    scanNearbyParkingSpots(coordinate)
+      .then(({ optimalSpot: best }) => {
+        if (!isMounted) return;
+        setOptimalSpot(best);
+        setSelectedSpot(best);
+        if (!best) {
+          Alert.alert(
+            'No parking found',
+            `OpenStreetMap lists no public parking within ${PARKING_SEARCH_RADIUS_METERS} m of ${name}.`
+          );
+        }
+      })
+      .catch(() => {
+        if (!isMounted) return;
+        setOptimalSpot(null);
+        setSelectedSpot(null);
+        Alert.alert(
+          'Parking lookup failed',
+          'Could not reach the OpenStreetMap parking database. Check your connection and try again.'
+        );
+      });
+
+    return () => {
+      isMounted = false;
+    };
+  }, [destination?.coordinate.latitude, destination?.coordinate.longitude, destination?.name]);
 
   // Fetch REAL ROAD-FOLLOWING ROUTES (via OSRM) with Live Traffic Alternatives
   useEffect(() => {
@@ -382,7 +426,7 @@ export default function MapScreen() {
     }
 
     if (roadManeuvers.length > 0) {
-      const index = Math.min(simStep, roadManeuvers.length - 1);
+      const index = Math.min(maneuverIndex, roadManeuvers.length - 1);
       return roadManeuvers[index];
     }
 
@@ -392,7 +436,76 @@ export default function MapScreen() {
       distanceText: drivingStats.km,
       icon: '🚗',
     };
-  }, [navPhase, simStep, roadManeuvers, optimalSpot, destination, drivingStats]);
+  }, [navPhase, maneuverIndex, roadManeuvers, optimalSpot, destination, drivingStats]);
+
+  // Advance to the next instruction once the current turn has actually been reached.
+  useEffect(() => {
+    if (!isNavigating || navPhase !== 'driving') return;
+    const next = roadManeuvers[maneuverIndex];
+    if (!next?.coordinate) return;
+    const metersToTurn = getDistanceInMeters(
+      userCoord.latitude,
+      userCoord.longitude,
+      next.coordinate.latitude,
+      next.coordinate.longitude
+    );
+    if (metersToTurn <= MANEUVER_REACHED_METERS && maneuverIndex < roadManeuvers.length - 1) {
+      setManeuverIndex(maneuverIndex + 1);
+    }
+  }, [isNavigating, navPhase, roadManeuvers, maneuverIndex, userCoord.latitude, userCoord.longitude]);
+
+  // Arrival: hand over to the walking leg once the car is really at the parking spot.
+  useEffect(() => {
+    if (!isNavigating || navPhase !== 'driving' || !optimalSpot || !destination) return;
+    const metersToSpot = getDistanceInMeters(
+      userCoord.latitude,
+      userCoord.longitude,
+      optimalSpot.coordinate.latitude,
+      optimalSpot.coordinate.longitude
+    );
+    if (metersToSpot > ARRIVAL_RADIUS_METERS) return;
+
+    setNavPhase('walking');
+    voiceGuidance.speakTurnManeuver(
+      {
+        instruction: 'You have arrived at your parking destination.',
+        street: optimalSpot.title,
+        distanceText: '',
+        icon: '🏁',
+      },
+      isVoiceMuted
+    );
+    Alert.alert(
+      '🅿️ Arrived!',
+      `You have reached ${optimalSpot.title}.\nNow walking ${optimalSpot.distanceToDestMeters}m to ${destination.name}.`
+    );
+  }, [isNavigating, navPhase, userCoord.latitude, userCoord.longitude, optimalSpot, destination, isVoiceMuted]);
+
+  // Keep the 3D cockpit camera on the real position while navigating.
+  useEffect(() => {
+    if (!isNavigating) return;
+    const isDriving = navPhase === 'driving';
+    const nextTurn = roadManeuvers[maneuverIndex]?.coordinate;
+    const gpsHeading = location?.coords.heading;
+    // GPS heading is null or negative when standing still; aim at the next turn instead.
+    const heading =
+      typeof gpsHeading === 'number' && gpsHeading >= 0
+        ? gpsHeading
+        : nextTurn
+        ? calculateBearing(userCoord, nextTurn)
+        : 0;
+
+    mapRef.current?.animateCamera(
+      {
+        center: userCoord,
+        pitch: isDriving ? 60 : 45,
+        heading,
+        altitude: isDriving ? 300 : 250,
+        zoom: isDriving ? 18.5 : 18,
+      },
+      { duration: 1000 }
+    );
+  }, [isNavigating, navPhase, location, maneuverIndex, roadManeuvers]);
 
   // Real-time CJIB Traffic Fine Calculation
   const speedAlert: SpeedAlert = useMemo(() => {
@@ -401,19 +514,20 @@ export default function MapScreen() {
 
   // Real-time Camera Radar Scanner & Speed Limit Adaptation
   useEffect(() => {
-    const alert = getUpcomingCameraWarning(vehiclePosition, 1500);
+    const alert = getUpcomingCameraWarning(userCoord, 1500);
     setCameraWarning(alert);
 
     if (alert) {
       setSpeedLimit(alert.camera.speedLimit);
     } else if (isNavigating) {
+      // Match a Dutch road number (A10, N201), not merely the letter "a" in a street name.
       const isHighway =
-        currentManeuver.street.toLowerCase().includes('a') ||
+        /\b[AN]\d{1,3}\b/i.test(currentManeuver.street) ||
         currentManeuver.instruction.toLowerCase().includes('highway') ||
         currentManeuver.instruction.toLowerCase().includes('snelweg');
       setSpeedLimit(isHighway ? 100 : 50);
     }
-  }, [vehiclePosition.latitude, vehiclePosition.longitude, isNavigating, currentManeuver.street, currentManeuver.instruction]);
+  }, [userCoord.latitude, userCoord.longitude, isNavigating, currentManeuver.street, currentManeuver.instruction]);
 
   // --- Voice Guidance (TTS) Notifications ---
 
@@ -465,7 +579,7 @@ export default function MapScreen() {
 
   // Center to user/vehicle location
   const handleRecenter = () => {
-    const target = isNavigating ? vehiclePosition : userCoord;
+    const target = userCoord;
     if (mapRef.current) {
       if (isNavigating) {
         mapRef.current.animateCamera(
@@ -486,125 +600,20 @@ export default function MapScreen() {
     }
   };
 
-  // Start In-App Turn-By-Turn Navigation (Advancing along real highway & road coordinates)
+  // Start In-App Turn-By-Turn Navigation. The car marker, the camera and the
+  // instructions all follow the real GPS position - nothing here is simulated.
   const handleStartInAppNavigation = () => {
     if (!destination || !optimalSpot || drivingPolyline.length === 0) return;
     setIsNavigating(true);
     setNavPhase('driving');
-    setSimStep(0);
-
-    const initialPoint = drivingPolyline[0] || userCoord;
-    const secondPoint = drivingPolyline[1] || optimalSpot.coordinate;
-    const initialBearing = calculateBearing(initialPoint, secondPoint);
-
-    // Scratch off initial point
-    addExploredCoordinate(initialPoint.latitude, initialPoint.longitude).then((geo) => {
-      if (geo) setExploredGeometry(geo);
-    });
-
-    // Initial 3D driver cockpit view
-    mapRef.current?.animateCamera(
-      {
-        center: initialPoint,
-        pitch: 60,
-        heading: initialBearing,
-        altitude: 300,
-        zoom: 18.5,
-      },
-      { duration: 800 }
-    );
-
-    if (simIntervalId) clearInterval(simIntervalId);
-
-    // Calculate jump step based on route length so simulation progresses smoothly
-    const totalPoints = drivingPolyline.length;
-    const stride = Math.max(1, Math.floor(totalPoints / 25));
-    let currentIdx = 0;
-
-    const interval = setInterval(() => {
-      const prevIdx = currentIdx;
-      currentIdx += stride;
-
-      if (currentIdx < totalPoints) {
-        setSimStep((prev) => prev + 1);
-        const prevPoint = drivingPolyline[prevIdx];
-        const nextPoint = drivingPolyline[currentIdx];
-        const bearing = calculateBearing(prevPoint, nextPoint);
-
-        setVehiclePosition(nextPoint);
-
-        // Scratch off fog of war along simulated path
-        addExploredCoordinate(nextPoint.latitude, nextPoint.longitude).then((geo) => {
-          if (geo) setExploredGeometry(geo);
-        });
-
-        // Check for upcoming camera near nextPoint
-        const camAlert = getUpcomingCameraWarning(nextPoint, 1500);
-        setCameraWarning(camAlert);
-        if (camAlert) {
-          setSpeedLimit(camAlert.camera.speedLimit);
-          // When approaching camera, simulate brief acceleration to demonstrate fine alert
-          if (camAlert.distanceMeters <= 550 && camAlert.distanceMeters >= 180) {
-            setCurrentSpeed(camAlert.camera.speedLimit + 18);
-          } else {
-            setCurrentSpeed(camAlert.camera.speedLimit);
-          }
-        }
-
-        // Keep camera locked in 3D driver cockpit view - altitude: 300 ensures iOS never zooms out!
-        mapRef.current?.animateCamera(
-          {
-            center: nextPoint,
-            pitch: 60,
-            heading: bearing,
-            altitude: 300,
-            zoom: 18.5,
-          },
-          { duration: 1200 }
-        );
-      } else {
-        clearInterval(interval);
-        setNavPhase('walking');
-        setVehiclePosition(optimalSpot.coordinate);
-        addExploredCoordinate(optimalSpot.coordinate.latitude, optimalSpot.coordinate.longitude).then((geo) => {
-          if (geo) setExploredGeometry(geo);
-        });
-        voiceGuidance.speakTurnManeuver(
-          {
-            instruction: 'You have arrived at your parking destination.',
-            street: optimalSpot.title,
-            distanceText: '',
-            icon: '🏁',
-          },
-          isVoiceMuted
-        );
-        mapRef.current?.animateCamera(
-          {
-            center: optimalSpot.coordinate,
-            pitch: 45,
-            heading: 0,
-            altitude: 250,
-            zoom: 18,
-          },
-          { duration: 800 }
-        );
-        Alert.alert(
-          '🅿️ Arrived at Free Parking!',
-          `You have reached ${optimalSpot.title}.\nNow walking ${optimalSpot.distanceToDestMeters}m to ${destination.name}.`
-        );
-      }
-    }, 2000);
-
-    setSimIntervalId(interval);
+    setManeuverIndex(0);
   };
 
   const handleStopNavigation = () => {
-    if (simIntervalId) clearInterval(simIntervalId);
     voiceGuidance.reset();
     setIsNavigating(false);
     setNavPhase('driving');
-    setSimStep(0);
-    setVehiclePosition(userCoord);
+    setManeuverIndex(0);
 
     mapRef.current?.animateCamera(
       { center: userCoord, pitch: 0, heading: 0, altitude: 1200, zoom: 16 },
@@ -623,7 +632,7 @@ export default function MapScreen() {
     setDrivingPolyline([]);
     setWalkingPolyline([]);
     setIsNavigating(false);
-    if (simIntervalId) clearInterval(simIntervalId);
+    setManeuverIndex(0);
 
     mapRef.current?.animateCamera(
       { center: userCoord, pitch: 0, heading: 0, altitude: 1200, zoom: 15 },
@@ -723,7 +732,7 @@ export default function MapScreen() {
         {!isNavigating && (
           <Circle
             center={scanCenter}
-            radius={750}
+            radius={PARKING_SEARCH_RADIUS_METERS}
             strokeWidth={2}
             strokeColor="rgba(59, 130, 246, 0.7)"
             fillColor="rgba(59, 130, 246, 0.06)"
@@ -793,7 +802,7 @@ export default function MapScreen() {
 
         {/* Active Vehicle Marker during In-App Navigation */}
         {isNavigating && (
-          <Marker coordinate={vehiclePosition} zIndex={40} anchor={{ x: 0.5, y: 0.5 }}>
+          <Marker coordinate={userCoord} zIndex={40} anchor={{ x: 0.5, y: 0.5 }}>
             <View style={styles.activeVehicleMarker}>
               <View style={styles.vehiclePuckGlow} />
               <View style={styles.vehiclePuck}>
@@ -821,13 +830,11 @@ export default function MapScreen() {
                 onPress={() => {
                   Alert.alert(
                     `📸 ${cam.name}`,
-                    isMobile ? `🚓 ${cam.name}` : cam.name,
                     `${cam.road}\n\nType: ${
                       isTraject
                         ? 'Trajectcontrole'
                         : isMobile
                         ? 'Mobiele Controle'
-                        ? 'Politiecontrole'
                         : isRedLight
                         ? 'Roodlicht & Flitser'
                         : 'Vaste Flitspaal'
@@ -835,12 +842,6 @@ export default function MapScreen() {
                   );
                 }}
               >
-                <View style={[styles.cameraMarkerBubble, isMobile && styles.cameraMarkerMobile]}>
-                  <Text style={styles.cameraMarkerEmoji}>
-                    {isTraject ? '⏱️' : isMobile ? '🚓' : isRedLight ? '🚦' : '📸'}
-                  </Text>
-                  <View style={styles.cameraMarkerSign}>
-                    <Text style={styles.cameraMarkerSignText}>{cam.speedLimit}</Text>
                 {isMobile ? (
                   // Police inspection: KEEP the emoticon!
                   <View style={styles.policeMarkerBubble}>
@@ -849,7 +850,6 @@ export default function MapScreen() {
                       <Text style={styles.cameraMarkerSignText}>{cam.speedLimit}</Text>
                     </View>
                   </View>
-                </View>
                 ) : (
                   // Regular speed camera / trajectcontrole: REMOVE emoticon, show authentic European speed limit sign!
                   <View style={styles.cameraSignOnlyBubble}>
@@ -865,7 +865,6 @@ export default function MapScreen() {
           const emoji =
             h.category === 'mobile_camera'
               ? '📸'
-              ? '🚓'
               : h.category === 'parking_warden'
               ? '👮'
               : h.category === 'accident'
@@ -956,7 +955,7 @@ export default function MapScreen() {
         cameraDisplayMode={cameraDisplayMode}
         onToggleMapType={() => setMapType((p) => (p === 'standard' ? 'satellite' : 'standard'))}
         onToggleTraffic={() => setShowTraffic((p) => !p)}
-        onToggleScratchMap={() => setShowScratchMap((p) => !p)}
+        onToggleScratchMap={handleToggleScratchMap}
         onCycleCameraDisplayMode={handleCycleCameraDisplayMode}
         onOpenHazardReport={() => setIsHazardModalVisible(true)}
         onOpenMemeShake={() => setIsMemeVisible(true)}
