@@ -35,8 +35,8 @@ export const RouteDrawer: React.FC<RouteDrawerProps> = ({
           <Text style={styles.matchIcon}>✨</Text>
           <Text style={styles.matchText}>
             {optimalSpot.pricePerHour === 0
-              ? `Found 100% Free Parking ${optimalSpot.distanceToDestMeters}m from ${destination.name}!`
-              : `Cheapest Parking: ${optimalSpot.label} (${optimalSpot.distanceToDestMeters}m walk)`}
+              ? `Found free parking ${optimalSpot.distanceToDestMeters}m from ${destination.name}!`
+              : `Best parking: ${optimalSpot.label} (${optimalSpot.distanceToDestMeters}m walk)`}
           </Text>
         </View>
 

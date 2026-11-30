@@ -80,11 +80,9 @@ export const NavigationHUD: React.FC<NavigationHUDProps> = ({
                     ? 'TRAJECTCONTROLE'
                     : cameraWarning.camera.type === 'mobile'
                     ? 'MOBIELE FLITSER'
-                    ? 'POLITIECONTROLE'
                     : cameraWarning.camera.type === 'red_light'
                     ? 'FLITS- & ROODLICHT'
                     : 'FLITSER GEMELD'}
-                    : 'FLITSER'}
                 </Text>
                 <Text style={styles.cameraAlertDistance}>
                   {cameraWarning.distanceMeters > 1000

@@ -3,13 +3,14 @@ export interface Coordinate {
   longitude: number;
 }
 
-export type ParkingType = 'free' | 'blue' | 'cheap' | 'paid' | 'hazard';
+export type ParkingType = 'free' | 'blue' | 'paid' | 'unknown';
 
 export interface ParkingSpot {
   id: string;
   title: string;
   type: ParkingType;
-  pricePerHour: number;
+  /** null when the data source does not state a tariff. Never guess a number here. */
+  pricePerHour: number | null;
   label: string;
   badge: string;
   distanceToDestMeters: number;
@@ -44,6 +45,8 @@ export interface TurnManeuver {
   street: string;
   distanceText: string;
   icon: string;
+  /** Where the maneuver happens, so navigation can tell when it has been reached. */
+  coordinate?: Coordinate;
 }
 
 export type NavPhase = 'driving' | 'walking';
